@@ -4,6 +4,7 @@ pub mod bcm;
 pub mod bikzsplit;
 pub mod config;
 pub mod events;
+pub mod events_jsonl;
 pub mod extract;
 pub mod fgcrc;
 pub mod format;

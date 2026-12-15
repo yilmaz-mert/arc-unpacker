@@ -26,6 +26,8 @@ rfd = "0.18.0"
 png = "0.18"
 raw-window-handle = "0.6"
 serde = { version = "1.0.229", features = ["derive"] }
+# The JSON Lines events and probe report of arc-unpack-vanta (src/events_jsonl.rs).
+serde_json = "1.0.157"
 sha1_smol = "1.0.1"
 sha2 = "0.11"
 # ISDone's IS7zipExtract (src/sevenz.rs): LZMA, LZMA2, PPMd, BCJ/BCJ2 and the other filters.

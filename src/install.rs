@@ -1657,8 +1657,9 @@ fn standin_env(cmd: &mut std::process::Command, map: Option<&Path>, cli: Option<
     }
 }
 
-/// arc-unpack's program for the FreeArc stand-ins: this one, arc-unpack.exe or the window, which
-/// takes the stand-in's `extract` command line itself (`tools::extract_main`). Never one found
+/// arc-unpack's program for the FreeArc stand-ins: this one, arc-unpack.exe, the window or
+/// arc-unpack-vanta.exe, which take the stand-in's `extract` command line themselves
+/// (`tools::extract_main`). Never one found
 /// elsewhere: an arc-unpack.exe next to the window in Downloads came from somewhere else, and,
 /// planted once, would run as administrator on every later install.
 fn cli_exe() -> Option<PathBuf> {
@@ -1669,7 +1670,7 @@ fn cli_exe() -> Option<PathBuf> {
 /// programs that take the stand-in's command line), else none; never a file next to it.
 fn cli_exe_for(me: PathBuf) -> Option<PathBuf> {
     let name = me.file_name()?.to_string_lossy().to_ascii_lowercase();
-    ["arc-unpack.exe", "arc-unpack-gui.exe"].contains(&name.as_str()).then_some(me)
+    ["arc-unpack.exe", "arc-unpack-gui.exe", "arc-unpack-vanta.exe"].contains(&name.as_str()).then_some(me)
 }
 
 /// A cmd command line's `&&`-chained commands (quotes respected); None if it uses `&` alone.
@@ -5238,6 +5239,9 @@ mod tests {
         assert_eq!(cli_exe_for(beside.clone()), Some(beside));
         assert_eq!(cli_exe_for(renamed), None);
         assert_eq!(cli_exe_for(dir.path().join("x.exe")), None);
+        // The engine of another program (arc-unpack-vanta), which takes the same command line.
+        let vanta = file("arc-unpack-vanta.exe");
+        assert_eq!(cli_exe_for(vanta.clone()), Some(vanta));
     }
 
     /// With /D, cmd runs the steps' lines as before, quotes and all (`cmd /?`: the line after
