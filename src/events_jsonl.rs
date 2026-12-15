@@ -453,6 +453,12 @@ pub fn create_new_checked(path: &Path) -> Result<std::fs::File> {
     };
     anyhow::ensure!(path.is_absolute(), "the events file must be given as an absolute path: {}", path.display());
     let wanted = std::path::absolute(path)?;
+    // Where the file will be, as GetFinalPathNameByHandleW names it: the folder's 8.3 short
+    // names (C:\Users\RUNNER~1\...) in their long form. Only names are expanded, links are
+    // not followed (as std::fs::canonicalize would): a junction on the way still differs.
+    let name = wanted.file_name().context("the events file has no file name")?;
+    let parent = wanted.parent().context("the events file has no folder")?;
+    let expected = long_path(parent)?.join(name);
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -470,8 +476,8 @@ pub fn create_new_checked(path: &Path) -> Result<std::fs::File> {
         }
         anyhow::ensure!(n > 0 && n <= buf.len(), "can't read where the events file is: {}", std::io::Error::last_os_error());
         let real = String::from_utf16_lossy(&buf[..n]);
-        if !same_path(&real, &wanted.to_string_lossy()) {
-            bail!("the events file is at {real}, not {} (a link on the way?)", wanted.display());
+        if !same_path(&real, &expected.to_string_lossy()) {
+            bail!("the events file is at {real}, not {} (a link on the way?)", expected.display());
         }
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         anyhow::ensure!(unsafe { GetFileInformationByHandle(h, &mut info) } != 0, "can't read the events file: {}", std::io::Error::last_os_error());
@@ -487,6 +493,26 @@ pub fn create_new_checked(path: &Path) -> Result<std::fs::File> {
         return Err(e);
     }
     Ok(file)
+}
+
+/// `p` (an existing path) with each 8.3 short name in it replaced by its long name. Junctions
+/// and symbolic links on the way are kept as they are, not followed.
+#[cfg(windows)]
+fn long_path(p: &Path) -> Result<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 512];
+    loop {
+        // The length written (without the NUL), or the size needed (with it) when too small.
+        let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        anyhow::ensure!(n > 0, "read the long name of {}: {}", p.display(), std::io::Error::last_os_error());
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(std::ffi::OsString::from_wide(&buf).into());
+        }
+        buf.resize(n, 0);
+    }
 }
 
 #[cfg(not(windows))]
@@ -739,6 +765,48 @@ mod tests {
         assert!(create_new_checked(&p).is_err());
         drop(w);
         assert!(create_new_checked(Path::new("relative.jsonl")).is_err());
+        Ok(())
+    }
+
+    /// `p`'s 8.3 short form (`p` itself when the volume makes no short names).
+    #[cfg(windows)]
+    fn short_path(p: &Path) -> std::path::PathBuf {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        assert!(n > 0 && n < buf.len(), "GetShortPathNameW: {}", std::io::Error::last_os_error());
+        std::ffi::OsString::from_wide(&buf[..n]).into()
+    }
+
+    /// GitHub's runners give TEMP as C:\Users\RUNNER~1\...: the file's real path has the long
+    /// names, and that is the same place.
+    #[cfg(windows)]
+    #[test]
+    fn events_file_under_an_8dot3_short_path_is_accepted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let long = dir.path().join("a folder with a long name");
+        std::fs::create_dir(&long)?;
+        let short = short_path(&long);
+        if short.file_name() == long.file_name() {
+            eprintln!("this volume makes no 8.3 names: nothing to check");
+            return Ok(());
+        }
+        let w = EventsFile::create(&short.join("events.jsonl"))?;
+        w.hello("test");
+        assert!(std::fs::read_to_string(long.join("events.jsonl"))?.contains("\"kind\":\"hello\""));
+        // A junction reached by its short name is still a junction.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real)?;
+        let link = dir.path().join("a junction with a long name");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output()?;
+        assert!(made.status.success(), "mklink /J failed");
+        let short_link = short_path(&link);
+        assert_ne!(short_link.file_name(), link.file_name());
+        let err = create_new_checked(&short_link.join("events.jsonl")).err().map(|e| format!("{e:#}"));
+        assert!(err.as_deref().is_some_and(|e| e.contains("a link on the way")), "{err:?}");
+        assert!(!real.join("events.jsonl").exists(), "the redirected file is deleted again");
         Ok(())
     }
 
