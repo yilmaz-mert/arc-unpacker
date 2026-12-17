@@ -123,6 +123,9 @@ impl Registry {
 #[derive(Clone)]
 pub struct Ctx {
     pub temp_dir: PathBuf,
+    /// Where a codec told to keep a scratch file (`--scratch=<folder>`) gets a folder of its own
+    /// (None: in `temp_dir`). See `own_scratch`.
+    pub scratch_dir: Option<PathBuf>,
     pub host_dir: PathBuf,
     pub tune: bool,
     pub reg: Registry,
@@ -635,7 +638,7 @@ fn spawn_child(spec: &ExtSpec, mut cmd: Command, ctx: &Ctx) -> Result<Spawned> {
     }
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let tail = Arc::new(StderrTail::default());
+    let tail = Arc::new(StderrTail { command: command_line(&cmd), ..Default::default() });
     if let Some(mut err) = child.stderr.take() {
         let tail = tail.clone();
         std::thread::spawn(move || {
@@ -666,6 +669,16 @@ fn spawn_child(spec: &ExtSpec, mut cmd: Command, ctx: &Ctx) -> Result<Spawned> {
 struct StderrTail {
     buf: Mutex<Vec<u8>>,
     ended: std::sync::atomic::AtomicBool,
+    /// How the codec was started, for an exit it says nothing about.
+    command: String,
+}
+
+/// A codec's command for a message: the program's name and its arguments.
+fn command_line(cmd: &Command) -> String {
+    let quoted = |s: String| if s.contains(char::is_whitespace) { format!("\"{s}\"") } else { s };
+    let program = Path::new(cmd.get_program());
+    let program = program.file_name().unwrap_or(program.as_os_str()).to_string_lossy().into_owned();
+    std::iter::once(program).chain(cmd.get_args().map(|a| a.to_string_lossy().into_owned())).map(quoted).collect::<Vec<_>>().join(" ")
 }
 
 fn exit_error(label: &str, status: std::process::ExitStatus, tail: &StderrTail) -> anyhow::Error {
@@ -679,7 +692,8 @@ fn exit_error(label: &str, status: std::process::ExitStatus, tail: &StderrTail) 
     let t = tail.buf.lock().unwrap();
     let msg = String::from_utf8_lossy(&t);
     let msg = msg.trim();
-    if msg.is_empty() { anyhow!("{label} exited with {status}") } else { anyhow!("{label} exited with {status}: {msg}") }
+    // (fogg says nothing when it can't open its scratch file: its arguments were the only clue.)
+    if msg.is_empty() { anyhow!("{label} exited with {status} and no message; started as: {}", tail.command) } else { anyhow!("{label} exited with {status}: {msg}") }
 }
 
 /// Copies `input` into a child's stdin. A child that stops reading early (BrokenPipe) is not an
@@ -709,6 +723,8 @@ struct ChildOut {
     reg: Registry,
     /// The process's own working folder, removed with this stream.
     _own_dir: Option<RemoveDir>,
+    /// Its scratch folder, if it was told to use one, also removed with this stream.
+    _scratch: Option<RemoveDir>,
 }
 
 impl Read for ChildOut {
@@ -891,6 +907,7 @@ fn external_untee(spec: ExtSpec, mut input: Stream, ctx: &Ctx) -> Result<Stream>
             input = readahead(input, ahead_in, format!("read-ahead {}", spec.label), ctx);
         }
         let own_dir = own_workdir(&spec, ctx)?;
+        let (spec, scratch) = own_scratch(spec, ctx)?;
         let mut cmd = command(&spec, Path::new(""), Path::new(""), workdir_of(&spec, &own_dir), ctx.tune);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let sp = spawn_child(&spec, cmd, ctx)?;
@@ -905,6 +922,7 @@ fn external_untee(spec: ExtSpec, mut input: Stream, ctx: &Ctx) -> Result<Stream>
             checked: false,
             reg: ctx.reg.clone(),
             _own_dir: own_dir,
+            _scratch: scratch,
         });
         if ahead_out > 0 {
             return Ok(readahead(out, ahead_out, format!("write-behind {label}"), ctx));
@@ -1337,6 +1355,8 @@ fn run_process(spec: &ExtSpec, mut input: Stream, w: &mut PipeWriter, ctx: &Ctx)
         PathBuf::from(format!("{}{ext}", base.display()))
     };
     let own_dir = own_workdir(spec, ctx)?;
+    let (spec, _scratch) = own_scratch(spec.clone(), ctx)?;
+    let spec = &spec;
     let in_file = with_ext(&tin, "{input}");
     let out_file = match &spec.datafile {
         Some(name) => workdir_of(spec, &own_dir).join(name),
@@ -1403,6 +1423,38 @@ fn own_workdir(spec: &ExtSpec, ctx: &Ctx) -> Result<Option<RemoveDir>> {
     let dir = ctx.temp_dir.join(format!("arcunp-{}-{}.cwd", std::process::id(), unique()));
     std::fs::create_dir_all(&dir).with_context(|| format!("create working folder {}", dir.display()))?;
     Ok(Some(RemoveDir(dir)))
+}
+
+const SCRATCH: &str = "--scratch=";
+
+/// The folder a codec is told to keep its scratch file in: fogg's `--scratch=<folder>`.
+pub(crate) fn scratch_folder(arg: &str) -> Option<&str> {
+    arg.get(..SCRATCH.len()).filter(|p| p.eq_ignore_ascii_case(SCRATCH)).map(|_| &arg[SCRATCH.len()..])
+}
+
+/// Gives a codec with `--scratch=<folder>` a new folder of its own there. FitGirl's scripts add
+/// `--scratch="{app}\temp-fitgirl"` to fogg's command, the folder they also name as unarc.dll's
+/// work folder (which makes it), and delete it after every archive. Nothing made it here, and
+/// fogg can't open its file in a folder that isn't there: it exits with code 1 and no message
+/// once its input needs one (Waltz and Jam, Castlevania: Lords of Shadow). The script's own
+/// folder wouldn't do either: it deletes that one while another archive is extracted early.
+fn own_scratch(mut spec: ExtSpec, ctx: &Ctx) -> Result<(ExtSpec, Option<RemoveDir>)> {
+    let Some(i) = spec.argv.iter().skip(1).position(|a| scratch_folder(a).is_some()).map(|i| i + 1) else {
+        return Ok((spec, None));
+    };
+    let name = format!("arcunp-{}-{}.scratch", std::process::id(), unique());
+    // Beside the game folder that may not be allowed, where the game folder itself is.
+    let dir = match ctx.scratch_dir.as_ref().map(|d| d.join(&name)) {
+        Some(d) if std::fs::create_dir_all(&d).is_ok() => d,
+        _ => {
+            let d = ctx.temp_dir.join(&name);
+            std::fs::create_dir_all(&d).with_context(|| format!("create scratch folder {}", d.display()))?;
+            d
+        }
+    };
+    let abs = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
+    spec.argv[i] = format!("{SCRATCH}{}", abs.display());
+    Ok((spec, Some(RemoveDir(dir))))
 }
 
 fn workdir_of<'a>(spec: &'a ExtSpec, own: &'a Option<RemoveDir>) -> &'a Path {
@@ -1524,7 +1576,7 @@ mod tests {
             expect.extend_from_slice(&block);
         }
         let stages = Config::default().resolve("4x4:b1mb:storing").unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
         let mut out = Vec::new();
         build(&stages, Box::new(io::Cursor::new(data)), Some(expect.len() as u64), &ctx).unwrap().read_to_end(&mut out).unwrap();
         assert!(ctx.reg.join().is_empty());
@@ -1535,7 +1587,7 @@ mod tests {
     /// them reaches a block, and the buffers come back after use.
     #[test]
     fn reused_four_by_four_buffers_hold_only_their_block() {
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: false };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: false };
         let storing = Config::default().resolve("storing").unwrap();
         let b = BlockBuffers::new(2);
         for n in [9000, 3000] {
@@ -1572,7 +1624,7 @@ mod tests {
             expect.extend_from_slice(&block);
         }
         let stages = Config::default().resolve("4x4:b1mb:storing").unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
         let mut out = Vec::new();
         build(&stages, Box::new(io::Cursor::new(data)), Some(expect.len() as u64), &ctx).unwrap().read_to_end(&mut out).unwrap();
         assert!(ctx.reg.join().is_empty());
@@ -1585,7 +1637,7 @@ mod tests {
     fn flag_only_stage_drops_the_flag_byte() {
         let cfg: Config = toml::from_str("[methods.woohoo]\ncmd = ''").unwrap();
         let stages = cfg.resolve("woohoo").unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: false };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: false };
         let decode = |input: Vec<u8>| {
             let mut out = Vec::new();
             build(&stages, Box::new(io::Cursor::new(input)), None, &ctx).unwrap().read_to_end(&mut out).map(|_| out)
@@ -1604,7 +1656,7 @@ mod tests {
 
     #[test]
     fn readahead_passes_bytes_and_errors_on() {
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: std::env::temp_dir(), tune: false, reg: Registry::default(), readahead: true };
         let data: Vec<u8> = (0..(3usize << 20) + 17).map(|i| (i * 7) as u8).collect();
         let mut out = Vec::new();
         readahead(Box::new(io::Cursor::new(data.clone())), 16, "t".into(), &ctx).read_to_end(&mut out).unwrap();
@@ -1627,6 +1679,56 @@ mod tests {
         assert_eq!(ctx.reg.join().len(), 1);
     }
 
+    /// `--scratch=` gets a new folder each time, where the install wants it (or in the temp folder
+    /// if that can't be made), and it is gone once the codec is done.
+    #[test]
+    fn every_codec_gets_its_own_scratch_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (temp, beside) = (tmp.path().join("temp"), tmp.path().join("game.arc-unpack-staging").join("scratch"));
+        let spec = |args: &[&str]| ExtSpec {
+            label: "fogg".into(),
+            argv: args.iter().map(|a| a.to_string()).collect(),
+            workdir: None,
+            input_file: false,
+            output_file: false,
+            header: false,
+            performance_cores: false,
+            rank: 0,
+            datafile: None,
+        };
+        let ctx = |scratch_dir: PathBuf| Ctx {
+            temp_dir: temp.clone(),
+            scratch_dir: Some(scratch_dir),
+            host_dir: temp.clone(),
+            tune: false,
+            reg: Registry::default(),
+            readahead: false,
+        };
+        let used = |s: &ExtSpec| PathBuf::from(scratch_folder(&s.argv[2]).unwrap());
+        let named = r"D:\Games\Waltz\temp-fitgirl";
+        let fogg = spec(&["fogg.exe", "-m2g", &format!("--scratch={named}"), "-t4"]);
+
+        let there = ctx(beside.clone());
+        let (a, a_dir) = own_scratch(fogg.clone(), &there).unwrap();
+        let (b, b_dir) = own_scratch(fogg.clone(), &there).unwrap();
+        assert!(used(&a) != used(&b));
+        assert!(used(&a).is_dir() && used(&b).is_dir() && used(&a).starts_with(&beside), "{:?}", a.argv);
+        assert_eq!((a.argv[1].as_str(), a.argv[3].as_str()), ("-m2g", "-t4"));
+        drop((a_dir, b_dir));
+        assert!(!used(&a).exists() && !used(&b).exists());
+
+        // A file is in the way of the folder beside the game.
+        let blocked = tmp.path().join("file");
+        std::fs::write(&blocked, b"").unwrap();
+        let (c, _c_dir) = own_scratch(fogg, &ctx(blocked)).unwrap();
+        assert!(used(&c).is_dir() && used(&c).starts_with(&temp));
+
+        // Any other codec: as it is.
+        let plain = spec(&["xtool.exe", "decode", "-"]);
+        let (d, none) = own_scratch(plain.clone(), &there).unwrap();
+        assert!(none.is_none() && d.argv == plain.argv);
+    }
+
     /// FitGirl's lzma2 stage on a thread of its own: the xz decoder's bytes, a cpu/wall line
     /// under its label, and a stream cut short reaching the next stage as an error.
     #[test]
@@ -1634,7 +1736,7 @@ mod tests {
         let data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/xz/dict-4k-crc32.xz")).unwrap();
         let mut expect = Vec::new();
         crate::xz::decode(&mut &data[..], &mut expect).unwrap();
-        let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: std::env::temp_dir(), tune: true, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: std::env::temp_dir(), tune: true, reg: Registry::default(), readahead: true };
         let mut out = Vec::new();
         xz_here("lzma2", Box::new(io::Cursor::new(data.clone())), &ctx).read_to_end(&mut out).unwrap();
         assert!(ctx.reg.join().is_empty());
@@ -1657,7 +1759,7 @@ mod tests {
         crate::bcm::decode(&data, &mut expect).unwrap();
         let tmp = std::env::temp_dir().join(format!("arcunp-bcm-stage-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let ctx = Ctx { temp_dir: tmp.clone(), host_dir: tmp.clone(), tune: false, reg: Registry::default(), readahead: true };
+        let ctx = Ctx { temp_dir: tmp.clone(), scratch_dir: None, host_dir: tmp.clone(), tune: false, reg: Registry::default(), readahead: true };
         let (mut spill, cleanup) = bcm_here("bcm", &data, &ctx).unwrap();
         let mut out = Vec::new();
         spill.read_to_end(&mut out).unwrap();

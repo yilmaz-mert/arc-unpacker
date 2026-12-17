@@ -207,6 +207,7 @@ fn real_main() -> Result<()> {
             let reg = arc_unpack::stage::Registry::default();
             let ctx = arc_unpack::stage::Ctx {
                 temp_dir: std::env::temp_dir(),
+                scratch_dir: None,
                 host_dir: std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default(),
                 tune: true,
                 reg: reg.clone(),
@@ -628,6 +629,7 @@ fn go(run: RunArgs, out: Option<PathBuf>, overwrite: bool, writers: usize) -> Re
         stall_timeout: run.stall_timeout,
         tune: !run.no_tune,
         temp_dir: run.temp_dir.unwrap_or_else(std::env::temp_dir),
+        scratch_dir: None,
         host_dir,
         cancel: Default::default(),
         heavy_jobs: run.heavy_jobs,

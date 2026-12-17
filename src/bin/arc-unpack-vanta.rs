@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// This patch's version, after arc-unpack's own.
-const VANTA_PATCH: u32 = 1;
+const VANTA_PATCH: u32 = 2;
 /// How long a cancelled run may take to stop before it is ended.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
 /// How often the cancel file and the caller's process are looked at.

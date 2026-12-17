@@ -78,6 +78,24 @@ pub fn translate_cmd(s: &Section) -> String {
     cmd
 }
 
+/// The scratch folders arc.ini's decoders are told to use (`stage::scratch_folder`): full paths
+/// only, and none that isn't valid UTF-8 here (the file is in the PC's code page).
+pub fn scratch_folders(text: &str) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for s in parse(text).0 {
+        for arg in crate::config::split_cmdline(&s.unpackcmd) {
+            if let Some(dir) = crate::stage::scratch_folder(&arg).map(Path::new)
+                && dir.is_absolute()
+                && !arg.contains(char::REPLACEMENT_CHARACTER)
+                && !out.iter().any(|d| d == dir)
+            {
+                out.push(dir.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
 fn toml_str(s: &str) -> String {
     if !s.contains('\'') && !s.contains('\n') {
         format!("'{s}'")
@@ -159,6 +177,17 @@ pub fn to_toml(arc_ini: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As Waltz and Jam's script leaves its arc.ini.
+    #[test]
+    #[cfg(windows)]
+    fn finds_the_scratch_folders() {
+        let ini = "[External compressor:fogg64,fogg128,fogg]\r\nheader=0\r\n\
+                   unpackcmd= fogg.exe -t100p -m2g --scratch=\"D:\\My Games\\Waltz\\temp-fitgirl\" <stdin> <stdout>\r\n\
+                   [External compressor:a]\r\nunpackcmd=a.exe --scratch=here <stdin> <stdout>\r\n\
+                   [External compressor:b]\r\nunpackcmd=b.exe <stdin> <stdout>\r\n";
+        assert_eq!(scratch_folders(ini), [Path::new(r"D:\My Games\Waltz\temp-fitgirl")]);
+    }
 
     const INI: &str = "[Common]\r\nfoo=bar\r\n\r\n[External compressor:ccm123, ccmx123]\r\nmem = 276\r\n; comment\r\npackcmd   = {compressor} c $$arcdatafile$$.tmp $$arcpackedfile$$.tmp\r\nunpackcmd = {compressor} d $$arcpackedfile$$.tmp $$arcdatafile$$.tmp\r\n\r\n[External compressor:srep]\r\nheader = 0\r\npackcmd = srep {options} - - <stdin> <stdout>\r\nunpackcmd = srep -d {options}- - <stdin> <stdout>\r\n\r\n[External compressor:tempfile]\r\nheader=0\r\n";
 

@@ -609,6 +609,7 @@ fn run_role(
         skip_missing: false,
         tune: opts.tune,
         temp_dir: opts.cache_dir.join("tmp"),
+        scratch_dir: None,
         host_dir: opts.host_dir.clone(),
         stall_timeout: opts.stall_timeout,
         cancel: opts.cancel.clone(),
@@ -2982,6 +2983,8 @@ impl ScriptRunner<'_> {
             skip_missing: false,
             tune: self.opts.tune,
             temp_dir: self.opts.cache_dir.join("tmp"),
+            // On the game's drive, as the script has it, and removed with the staging folder.
+            scratch_dir: Some(staging_dir(&self.app).join("scratch")),
             host_dir: self.opts.host_dir.clone(),
             stall_timeout: self.opts.stall_timeout,
             cancel,

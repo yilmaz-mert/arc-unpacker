@@ -7,6 +7,8 @@
 //!   testfilter --dialog        show a modal error MessageBox (like some real codecs), then exit 4
 //!   testfilter --lockcwd       XOR stdin -> stdout while holding a fixed-name file in the working
 //!                              folder; exit 5 if it's already there (like the Razor stdio build)
+//!   testfilter --scratch=<dir> XOR stdin -> stdout while holding a fixed-name file in <dir>; exit 1
+//!                              without a message if it can't be made there (like fogg)
 use std::io::{Read, Write};
 
 fn xor(buf: &mut [u8]) {
@@ -50,6 +52,17 @@ fn main() {
             std::io::stdout().lock().write_all(&buf).unwrap();
             let _ = std::fs::remove_file(lock);
         }
+        [arg] if arg.starts_with("--scratch=") => {
+            let file = std::path::Path::new(&arg["--scratch=".len()..]).join("testfilter.scratch");
+            if std::fs::OpenOptions::new().write(true).create_new(true).open(file).is_err() {
+                std::process::exit(1);
+            }
+            let mut buf = read_all();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            xor(&mut buf);
+            std::io::stdout().lock().write_all(&buf).unwrap();
+        }
+        ["--fail-silent"] => std::process::exit(1),
         ["--hang"] => {
             read_all();
             loop {

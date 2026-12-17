@@ -26,6 +26,8 @@ pub struct Options {
     pub skip_missing: bool,
     pub tune: bool,
     pub temp_dir: PathBuf,
+    /// See `stage::Ctx::scratch_dir`.
+    pub scratch_dir: Option<PathBuf>,
     pub host_dir: PathBuf,
     /// Seconds without any progress before a block is declared hung and stopped (0 = never).
     pub stall_timeout: u64,
@@ -972,7 +974,7 @@ fn run_block(archive: &Archive, block: &DataBlock, cfg: &Config, opts: &Options,
     });
 
     let reg = Registry::default();
-    let ctx = Ctx { temp_dir: opts.temp_dir.clone(), host_dir: opts.host_dir.clone(), tune: opts.tune, reg: reg.clone(), readahead: true };
+    let ctx = Ctx { temp_dir: opts.temp_dir.clone(), scratch_dir: opts.scratch_dir.clone(), host_dir: opts.host_dir.clone(), tune: opts.tune, reg: reg.clone(), readahead: true };
     let output = stage::build(&stages, input, Some(block.origsize), &ctx).with_context(|| format!("start the decoders for {}", block.method))?;
     let produced = Arc::new(AtomicU64::new(0));
     let output: Stream = Box::new(CountOut { inner: output, n: produced.clone(), id, sink: sink.clone(), reported: 0 });
@@ -1223,6 +1225,11 @@ fn run_unarc(archive: &Archive, cfg: &Config, opts: &Options, id: usize, sink: &
     cmd.arg(if opts.overwrite { "-o+" } else { "-o-" });
     if let Some(ini) = cfg.arc_ini_path() {
         cmd.arg(format!("-cfg{}", abs(&ini).display()));
+        // unarc.dll starts arc.ini's commands itself, with the scratch folder they name. Under the
+        // original installer that folder is there (see `stage::own_scratch`).
+        for dir in std::fs::read(&ini).map(|b| crate::arcini::scratch_folders(&String::from_utf8_lossy(&b))).unwrap_or_default() {
+            let _ = std::fs::create_dir_all(dir);
+        }
     }
     if let Some(out) = &opts.out_dir {
         cmd.arg(format!("-dp{}", abs(out).display()));
@@ -1878,6 +1885,7 @@ mod tests {
             skip_missing: false,
             tune: false,
             temp_dir: std::env::temp_dir(),
+            scratch_dir: None,
             host_dir: std::env::temp_dir(),
             stall_timeout: 0,
             cancel: Arc::new(AtomicBool::new(false)),

@@ -379,7 +379,7 @@ fn decode_control_block(stages: &[crate::config::Stage], raw: Vec<u8>, origsize:
     use crate::stage::{Ctx, Registry};
     let reg = Registry::default();
     // (Built-in stages start no programs: the folders aren't used.)
-    let ctx = Ctx { temp_dir: std::env::temp_dir(), host_dir: PathBuf::new(), tune: false, reg: reg.clone(), readahead: false };
+    let ctx = Ctx { temp_dir: std::env::temp_dir(), scratch_dir: None, host_dir: PathBuf::new(), tune: false, reg: reg.clone(), readahead: false };
     let mut out = Vec::with_capacity(origsize.min(64 << 20) as usize);
     let read = crate::stage::build(stages, Box::new(std::io::Cursor::new(raw)), Some(origsize), &ctx)
         .and_then(|s| s.take(origsize.saturating_add(1)).read_to_end(&mut out).map_err(anyhow::Error::from));

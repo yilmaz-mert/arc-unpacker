@@ -1274,6 +1274,7 @@ fn extract_as_the_cli(cfg: &Path, out: &Path, jobs: usize, archive: &Path) -> Re
         stall_timeout: 600,
         tune: true,
         temp_dir: std::env::temp_dir(),
+        scratch_dir: None,
         host_dir: std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default(),
         cancel: Default::default(),
         heavy_jobs: 2,

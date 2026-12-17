@@ -245,6 +245,18 @@ header = false
 cmd = '"{filter}" --dialog'
 header = false
 
+[methods.scratch]
+cmd = '"{filter}" --scratch="no such folder/temp-fitgirl"'
+header = false
+
+[methods.scratchfile]
+cmd = '"{filter}" --scratch="no such folder/temp-fitgirl"'
+header = true
+
+[methods.failsilent]
+cmd = '"{filter}" --fail-silent'
+header = false
+
 [methods.lockcwd]
 cmd = '"{filter}" --lockcwd'
 header = false
@@ -954,6 +966,7 @@ fn cancel_stops_a_running_block() {
         skip_missing: false,
         tune: false,
         temp_dir: std::env::temp_dir(),
+        scratch_dir: None,
         host_dir: Path::new(env!("CARGO_BIN_EXE_arc-unpack")).parent().unwrap().to_path_buf(),
         stall_timeout: 0,
         cancel: cancel.clone(),
@@ -976,6 +989,41 @@ fn cancel_stops_a_running_block() {
     assert!(s.problems.iter().any(|p| p.contains("cancelled")), "{:?}", s.problems);
 }
 
+/// fogg's `--scratch=<folder>`, as FitGirl's scripts set it: the folder isn't there (unarc.dll
+/// would have made it), and archives run at once. Each codec process gets one of its own, through
+/// both ways a codec is started, and nothing is left of them.
+#[test]
+fn concurrent_codecs_get_separate_scratch_folders() {
+    let env = Env::new();
+    let names = ["s/0.bin", "s/1.bin", "s/2.bin", "s/3.bin"];
+    let flagged = |d: Vec<u8>| [vec![1], xor(d)].concat();
+    let blocks = (0..4u32)
+        .map(|i| {
+            let files = vec![file(names[i as usize], pseudo_random(400_000, 20 + i))];
+            if i < 2 { B { method: "scratch", files, encode: xor } } else { B { method: "scratchfile", files, encode: flagged } }
+        })
+        .collect();
+    env.write_archive("scratch.arc", blocks, true);
+    std::fs::create_dir(env.p("tmp")).unwrap();
+    let o = env.run(&["extract", "scratch.arc", "-o", "out", "-c", "codecs.toml", "-j", "4", "--temp-dir", "tmp"]);
+    assert!(o.status.success(), "{}", text(&o));
+    for i in 0..4u32 {
+        assert_file(&env.p("out"), names[i as usize], &pseudo_random(400_000, 20 + i));
+    }
+    assert!(!env.p("no such folder").exists());
+    assert_eq!(std::fs::read_dir(env.p("tmp")).unwrap().count(), 0);
+}
+
+/// A codec that exits without a word: the error says how it was started.
+#[test]
+fn a_silent_codec_failure_names_its_command() {
+    let env = Env::new();
+    env.write_archive("q.arc", vec![B { method: "failsilent", files: vec![file("f.bin", vec![1; 1000])], encode: |d| d }], true);
+    let o = env.run(&["extract", "q.arc", "-o", "out", "-c", "codecs.toml"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o).contains("no message; started as: testfilter.exe --fail-silent"), "{}", text(&o));
+}
+
 /// Resume: with a done_dir, finished jobs leave markers and a second run skips them.
 #[test]
 fn resume_skips_finished_jobs() {
@@ -990,6 +1038,7 @@ fn resume_skips_finished_jobs() {
         skip_missing: false,
         tune: false,
         temp_dir: std::env::temp_dir(),
+        scratch_dir: None,
         host_dir: Path::new(env!("CARGO_BIN_EXE_arc-unpack")).parent().unwrap().to_path_buf(),
         stall_timeout: 0,
         cancel: Default::default(),
@@ -1091,6 +1140,7 @@ fn resume_skips_finished_blocks_without_data() {
         skip_missing: false,
         tune: false,
         temp_dir: std::env::temp_dir(),
+        scratch_dir: None,
         host_dir: Path::new(env!("CARGO_BIN_EXE_arc-unpack")).parent().unwrap().to_path_buf(),
         stall_timeout: 0,
         cancel: Default::default(),
