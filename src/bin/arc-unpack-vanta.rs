@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// This patch's version, after arc-unpack's own.
-const VANTA_PATCH: u32 = 2;
+const VANTA_PATCH: u32 = 3;
 /// How long a cancelled run may take to stop before it is ended.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
 /// How often the cancel file and the caller's process are looked at.
@@ -192,6 +192,13 @@ fn probe_into(r: &mut ProbeReport, repack: &Path, target: &Path) -> Result<()> {
     }
     let choices = ss::choices(&inno, &plan, &repack);
     let base = ss::base_components(&inno);
+    let archives: Vec<PathBuf> = scan.archives.iter().map(|a| a.archive.path.clone()).collect();
+    let chosen = choices.iter().filter_map(|c| {
+        let selected = with_choice(&always_on(&choices, &base), c);
+        ss::plan_with(&inno, &script, &exe, &repack, &target, Some(selected)).ok()
+    });
+    let unclaimed = ss::unclaimed_archives(&archives, &plan, chosen);
+    anyhow::ensure!(unclaimed.is_empty(), "the installer's own window decides about {}", unclaimed.join(", "));
     let missing_parts = not_downloaded(&inno, &script, &exe, &repack, &choices, &base);
     r.components = choices
         .iter()
@@ -216,6 +223,21 @@ fn probe_into(r: &mut ProbeReport, repack: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The components every install has.
+fn always_on(choices: &[ss::Choice], base: &BTreeSet<String>) -> BTreeSet<String> {
+    choices.iter().filter(|c| c.fixed || base.contains(&c.name)).map(|c| c.name.clone()).collect()
+}
+
+/// `selected` with one more component ticked, and its parent.
+fn with_choice(selected: &BTreeSet<String>, c: &ss::Choice) -> BTreeSet<String> {
+    let mut out = selected.clone();
+    out.insert(c.name.clone());
+    if let Some((parent, _)) = c.name.rsplit_once('\\') {
+        out.insert(parent.to_string());
+    }
+    out
+}
+
 /// The optional parts whose archives aren't in the repack folder (as arc-unpack's window
 /// works them out): each part planned on its own on top of the base game.
 fn not_downloaded(
@@ -232,16 +254,11 @@ fn not_downloaded(
             Err(_) => Vec::new(),
         }
     };
-    let always: BTreeSet<String> = choices.iter().filter(|c| c.fixed || base.contains(&c.name)).map(|c| c.name.clone()).collect();
+    let always = always_on(choices, base);
     let before = missing(always.clone());
     let mut out = BTreeMap::new();
     for c in choices.iter().filter(|c| !always.contains(&c.name)) {
-        let mut selected = always.clone();
-        selected.insert(c.name.clone());
-        if let Some((parent, _)) = c.name.rsplit_once('\\') {
-            selected.insert(parent.to_string());
-        }
-        let own: Vec<String> = missing(selected).into_iter().filter(|m| !before.contains(m)).collect();
+        let own: Vec<String> = missing(with_choice(&always, c)).into_iter().filter(|m| !before.contains(m)).collect();
         if !own.is_empty() {
             out.insert(c.name.clone(), own);
         }

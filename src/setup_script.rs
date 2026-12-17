@@ -1413,6 +1413,32 @@ pub struct Preflight {
     pub missing: Vec<String>,
 }
 
+/// Archives in the repack folder that no plan takes: neither the default one nor one with any of
+/// `chosen` (the components the user can choose). DODI's installers pick such parts with
+/// checkboxes of their own window, which isn't here: unticked, the script leaves the archive
+/// out and reports success, so the install would lack it without a word.
+pub fn unclaimed_archives(archives: &[PathBuf], default: &Plan, chosen: impl Iterator<Item = Plan>) -> Vec<String> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let mut left: Vec<String> = archives.iter().map(|a| name(a)).collect();
+    let mut claim = |plan: &Plan| {
+        for step in plan.steps.iter().chain(&plan.skipped) {
+            if let Step::Extract { archive, .. } = step {
+                let taken = name(archive);
+                left.retain(|a| *a != taken);
+            }
+        }
+        left.is_empty()
+    };
+    if !claim(default) {
+        for plan in chosen {
+            if claim(&plan) {
+                break;
+            }
+        }
+    }
+    left
+}
+
 pub fn preflight(plan: &Plan, repack: &Path) -> Preflight {
     let src = std::path::absolute(repack).unwrap_or_else(|_| repack.to_path_buf());
     let mut out = Preflight::default();
@@ -1737,6 +1763,37 @@ mod tests {
         let comps = [component("text", true), component("credits", false)];
         assert_eq!(apply_checks_to(&comps, sel(&["text"]), &[(1, false), (1, true)]), sel(&["text", "credits"]));
         assert_eq!(apply_checks_to(&comps, sel(&["text"]), &[(0, false), (7, true)]), sel(&["text"]));
+    }
+
+    #[test]
+    fn an_archive_no_choice_takes_is_named() {
+        let plan = |steps: &[&str], skipped: &[&str]| {
+            let extract = |names: &[&str]| -> Vec<Step> {
+                let step = |n: &&str| Step::Extract { archive: Path::new(r"D:\Repack").join(n), out: PathBuf::new(), cfg: PathBuf::new(), base: None };
+                names.iter().map(step).collect()
+            };
+            Plan {
+                components: Vec::new(),
+                steps: extract(steps),
+                writes: Vec::new(),
+                queried: BTreeSet::new(),
+                messages: Vec::new(),
+                error: None,
+                tmp: PathBuf::new(),
+                parts: Parts::default(),
+                skipped: extract(skipped),
+                wizard: Vec::new(),
+            }
+        };
+        let folder = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| Path::new(r"D:\Repack").join(n)).collect() };
+        let none = || std::iter::empty();
+        assert!(unclaimed_archives(&folder(&["Data1.doi", "data2.doi"]), &plan(&["data1.doi", "data2.doi"], &[]), none()).is_empty());
+        // A checkbox of the installer's own window decides about it.
+        let french = folder(&["data1.doi", "data-french.doi"]);
+        assert_eq!(unclaimed_archives(&french, &plan(&["data1.doi"], &[]), none()), ["data-french.doi"]);
+        // One of the installer's components takes it, or the default choice leaves it out knowingly.
+        assert!(unclaimed_archives(&french, &plan(&["data1.doi"], &[]), [plan(&["data-french.doi"], &[])].into_iter()).is_empty());
+        assert!(unclaimed_archives(&french, &plan(&["data1.doi"], &["data-french.doi"]), none()).is_empty());
     }
 
     #[test]

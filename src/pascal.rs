@@ -16,6 +16,8 @@ const NEGATIVE_STACK_START: u32 = 0x4000_0000;
 /// Stop runaway scripts (an install procedure runs well under a million instructions).
 const MAX_STEPS: u64 = 200_000_000;
 const MAX_DEPTH: usize = 256;
+/// Longest array a script may ask for: they hold a window's controls or a list of files.
+const MAX_ARRAY: i64 = 1 << 20;
 
 /// Base type numbers of the compiled format.
 pub mod bt {
@@ -589,6 +591,10 @@ impl<'s> Vm<'s> {
                 self.enter(p)?;
                 Ok(false)
             }
+            Proc::External { key } if key == "SETARRAYLENGTH" || key == "GETARRAYLENGTH" => {
+                self.array_length(key == "SETARRAYLENGTH").with_context(|| format!("in {key}"))?;
+                Ok(false)
+            }
             Proc::External { key } => {
                 let (n, has_result) = host
                     .signature(key)
@@ -630,6 +636,28 @@ impl<'s> Vm<'s> {
                 Ok(false)
             }
         }
+    }
+
+    /// `SetArrayLength(var arr; n)` and `GetArrayLength(arr)`. Not the host's: new elements get
+    /// the array's element type, which only the script knows. On the stack, from the top: the
+    /// array, then the length; or the result variable, then the array.
+    fn array_length(&mut self, set: bool) -> Result<()> {
+        let top = self.stack.len();
+        ensure!(top >= self.base + 3, "not enough arguments on the stack");
+        let (first, second) = (self.stack[top - 1].v.clone(), self.stack[top - 2].v.clone());
+        let Value::Ref(target) = first else { bail!("not a variable") };
+        if !set {
+            let array = if let Value::Ref(rf) = &second { self.read(rf)? } else { second };
+            let Value::Arr(items) = array else { bail!("not an array") };
+            return self.write(&target, Value::Int(items.len() as i64));
+        }
+        let length = if let Value::Ref(rf) = &second { self.read(rf)? } else { second }.as_int();
+        ensure!((0..=MAX_ARRAY).contains(&length), "array length {length}");
+        let target = self.resolve(target)?;
+        let Value::Arr(mut items) = self.read(&target)? else { bail!("not an array") };
+        let new = self.type_at(&target).and_then(|t| self.s.child_type(t, 0)).map_or(Value::Nil, |t| self.s.default_value(t));
+        items.resize(length as usize, new);
+        self.write(&target, Value::Arr(items))
     }
 
     fn ret(&mut self) -> Result<bool> {
@@ -1059,24 +1087,29 @@ mod tests {
         }
     }
 
-    /// Builds a script: types [u32, unicodestring, u8], globals [u32 G0, ustring G1],
-    /// procs [0: external CONCATX, 1: MAIN (code), 2: external NOTE].
+    /// Builds a script: types [u32, unicodestring, u8, array of u32], globals [u32 G0, ustring G1,
+    /// array G2], procs [0: external CONCATX, 1: MAIN (code), 2: external NOTE,
+    /// 3: SETARRAYLENGTH, 4: GETARRAYLENGTH].
     fn script(body: &[u8]) -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [MAGIC, 23, 3, 3, 2, 1, 0] {
+        for v in [MAGIC, 23, 4, 5, 3, 1, 0] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         for base in [bt::U32, bt::UNICODE_STRING, bt::U8] {
             b.push(base);
             b.extend_from_slice(&0u32.to_le_bytes()); // no attributes
         }
+        b.push(bt::ARRAY);
+        b.extend_from_slice(&0u32.to_le_bytes()); // of u32
+        b.extend_from_slice(&0u32.to_le_bytes());
         // external "CONCATX"
         b.push(1);
         b.push(7);
         b.extend_from_slice(b"CONCATX");
         // internal MAIN, exported
-        // header, 3 types, CONCATX, MAIN (flags, start, len, name, empty decl), NOTE, 2 globals
-        let header_len = 28 + 3 * 5 + (2 + 7) + (1 + 8 + 4 + 4 + 4) + (2 + 4) + 2 * 5;
+        // header, 4 types, CONCATX, MAIN (flags, start, len, name, empty decl), NOTE, the two
+        // array functions, 3 globals
+        let header_len = 28 + 3 * 5 + 9 + (2 + 7) + (1 + 8 + 4 + 4 + 4) + (2 + 4) + 2 * (2 + 14) + 3 * 5;
         b.push(2);
         b.extend_from_slice(&(header_len as u32).to_le_bytes());
         b.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -1087,7 +1120,11 @@ mod tests {
         b.push(1);
         b.push(4);
         b.extend_from_slice(b"NOTE");
-        for t in [0u32, 1] {
+        for name in [b"SETARRAYLENGTH", b"GETARRAYLENGTH"] {
+            b.extend_from_slice(&[1, 14]);
+            b.extend_from_slice(name);
+        }
+        for t in [0u32, 1, 3] {
             b.extend_from_slice(&t.to_le_bytes());
             b.push(0);
         }
@@ -1165,6 +1202,53 @@ mod tests {
         assert_eq!(vm.global(0), Some(&Value::Int(3)));
         assert_eq!(vm.global(1), Some(&Value::Str("a|b".into())));
         assert_eq!(host.notes, ["a|b", "three"]);
+    }
+
+    impl Asm {
+        /// `SetArrayLength(G2, n)`: the length, then the array by reference.
+        fn set_length(&mut self, n: u32) -> &mut Self {
+            self.op(11).u32(0).op(0).local(1).int(0, n);
+            self.op(3).var(2);
+            self.op(5).u32(3).op(4).op(4)
+        }
+    }
+
+    #[test]
+    fn arrays_grow_shrink_and_tell_their_length() {
+        // The host doesn't know either function: the interpreter has them.
+        let mut a = Asm { code: Vec::new() };
+        a.set_length(3);
+        a.op(0).op(2).u32(2).u32(1).int(0, 7); // G2[1] := 7
+        a.set_length(5);
+        a.op(2).var(2); // G0 := GetArrayLength(G2): the array, then the result variable
+        a.op(3).var(0);
+        a.op(5).u32(4).op(4).op(4);
+        a.op(9);
+        let bytes = script(&a.code);
+        let s = Script::load(&bytes).unwrap();
+        let mut vm = Vm::new(&s);
+        vm.call("MAIN", &[], &mut TestHost::default()).unwrap();
+        assert_eq!(vm.global(0), Some(&Value::Int(5)));
+        let ints = |v: &[i64]| Value::Arr(v.iter().map(|&i| Value::Int(i)).collect());
+        assert_eq!(vm.global(2), Some(&ints(&[0, 7, 0, 0, 0])), "kept, and the new ones are the element type's zero");
+
+        let mut a = Asm { code: Vec::new() };
+        a.set_length(3).set_length(1).op(9);
+        let bytes = script(&a.code);
+        let s = Script::load(&bytes).unwrap();
+        let mut vm = Vm::new(&s);
+        vm.call("MAIN", &[], &mut TestHost::default()).unwrap();
+        assert_eq!(vm.global(2), Some(&ints(&[0])));
+    }
+
+    #[test]
+    fn an_absurd_array_length_stops_the_script() {
+        let mut a = Asm { code: Vec::new() };
+        a.set_length(u32::MAX).op(9);
+        let bytes = script(&a.code);
+        let s = Script::load(&bytes).unwrap();
+        let err = Vm::new(&s).call("MAIN", &[], &mut TestHost::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("array length"), "{err:#}");
     }
 
     #[test]
